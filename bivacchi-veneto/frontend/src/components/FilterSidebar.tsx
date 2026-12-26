@@ -34,6 +34,7 @@ interface FilterSidebarProps {
   selectedId: string | null;
   onSelectBivacco: (bivacco: Bivacco) => void;
   loading: boolean;
+  slowLoading: boolean;
   error: string | null;
   apiOnline: boolean | null;
   onRetry: () => void;
@@ -63,6 +64,7 @@ export default function FilterSidebar({
   selectedId,
   onSelectBivacco,
   loading,
+  slowLoading,
   error,
   apiOnline,
   onRetry,
@@ -282,6 +284,15 @@ export default function FilterSidebar({
       </div>
 
       <div className="alpine-scroll flex-1 overflow-y-auto p-2.5">
+        {loading && slowLoading && !error && (
+          <div className="mb-2.5 flex items-start gap-2 rounded-xl border border-amber-200/90 bg-amber-50/90 px-3 py-2.5 text-xs text-amber-900">
+            <RefreshCw className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-amber-700" />
+            <p className="leading-relaxed">
+              Avvio del server in corso, potrebbe volerci fino a 1 minuto...
+            </p>
+          </div>
+        )}
+
         {error ? (
           <div className="rounded-xl border border-red-200 bg-red-50/80 p-3.5 text-xs text-red-800">
             <div className="flex items-start gap-2">

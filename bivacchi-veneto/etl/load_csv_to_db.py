@@ -1,4 +1,4 @@
-"""Script ETL per importare data/raw/bivacchi_manuali.csv in data/processed/bivacchi.db."""
+"""Script ETL per importare data/raw/bivacchi_manuali.csv in SQLite o PostgreSQL."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import csv
 import json
 import math
 import re
-import sqlite3
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,31 +19,22 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.models import Bivacco, StatoBivacco
-from etl.seed_mock_db import (
-    CREATE_TABLE_SQL,
-    DB_PATH,
-    UPSERT_BIVACCO_SQL,
-    _serialize_row,
+from backend.db import (
+    BIVACCHI_COLUMNS,
+    DEFAULT_DB_PATH,
+    build_upsert_sql,
+    ensure_bivacchi_table,
+    get_database_url,
+    normalize_database_url,
+    open_db_connection,
+    serialize_bivacco_row,
 )
+from backend.models import Bivacco, StatoBivacco
 
+DB_PATH = DEFAULT_DB_PATH
 CSV_PATH = PROJECT_ROOT / "data" / "raw" / "bivacchi_manuali.csv"
 
-EXPECTED_COLUMNS = (
-    "id",
-    "nome",
-    "gruppo_montuoso",
-    "comune",
-    "provincia",
-    "quota_m",
-    "posti_letto",
-    "lat",
-    "lon",
-    "acqua_vicina",
-    "stato",
-    "note_accesso",
-    "fonti_url",
-)
+EXPECTED_COLUMNS = BIVACCHI_COLUMNS
 
 REQUIRED_COLUMNS = (
     "id",
@@ -72,13 +62,14 @@ class DiscardedRow:
 
 @dataclass(frozen=True)
 class LoadSummary:
-    """Riepilogo dell'esecuzione ETL CSV -> SQLite."""
+    """Riepilogo dell'esecuzione ETL CSV -> Database."""
 
     rows_read: int
     inserted: int
     updated: int
     discarded: list[DiscardedRow]
     total_in_db: int
+    skipped: int = 0
 
 
 def _clean_str(value: Optional[str]) -> Optional[str]:
@@ -221,11 +212,32 @@ def _is_blank_row(row: dict[Optional[str], Optional[str]]) -> bool:
     return True
 
 
+def _resolve_target_database(
+    db_path: Optional[Path],
+    database_url: Optional[str],
+) -> tuple[Optional[Path], Optional[str]]:
+    """Risolve il target SQLite o PostgreSQL dando priorità a db_path esplicito."""
+    if database_url is not None:
+        normalized = normalize_database_url(database_url)
+        if normalized is not None:
+            return None, normalized
+    if db_path is not None:
+        return db_path, None
+
+    env_url = get_database_url()
+    if env_url is not None:
+        return None, env_url
+    return DB_PATH, None
+
+
 def load_csv_to_db(
     csv_path: Path = CSV_PATH,
-    db_path: Path = DB_PATH,
+    db_path: Optional[Path] = None,
+    *,
+    database_url: Optional[str] = None,
+    skip_existing: bool = False,
 ) -> LoadSummary:
-    """Legge il CSV manuale, valida le righe ed esegue upsert in SQLite."""
+    """Legge il CSV manuale, valida le righe ed esegue upsert in SQLite o PostgreSQL."""
     if not csv_path.is_file():
         raise FileNotFoundError(f"File CSV non trovato: {csv_path}")
 
@@ -274,29 +286,48 @@ def load_csv_to_db(
 
             valid_bivacchi.append(bivacco)
 
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    target_db_path, target_database_url = _resolve_target_database(
+        db_path=db_path,
+        database_url=database_url,
+    )
+
     inserted = 0
     updated = 0
+    skipped = 0
 
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(CREATE_TABLE_SQL)
+    with open_db_connection(
+        db_path=target_db_path,
+        database_url=target_database_url,
+        require_existing_sqlite=False,
+    ) as db:
+        ensure_bivacchi_table(db)
         existing_ids = {
-            row[0] for row in conn.execute("SELECT id FROM bivacchi").fetchall()
+            row["id"] for row in db.execute("SELECT id FROM bivacchi").fetchall()
         }
 
         serialized_rows: list[tuple[Any, ...]] = []
         for bivacco in valid_bivacchi:
             if bivacco.id in existing_ids:
-                updated += 1
+                if skip_existing:
+                    skipped += 1
+                else:
+                    updated += 1
             else:
                 inserted += 1
                 existing_ids.add(bivacco.id)
-            serialized_rows.append(_serialize_row(bivacco))
+            serialized_rows.append(
+                serialize_bivacco_row(bivacco, is_postgres=db.is_postgres)
+            )
 
         if serialized_rows:
-            conn.executemany(UPSERT_BIVACCO_SQL, serialized_rows)
-        conn.commit()
-        total_in_db = conn.execute("SELECT COUNT(*) FROM bivacchi").fetchone()[0]
+            upsert_sql = build_upsert_sql(
+                is_postgres=db.is_postgres,
+                skip_existing=skip_existing,
+            )
+            db.executemany(upsert_sql, serialized_rows)
+
+        total_row = db.execute("SELECT COUNT(*) AS total FROM bivacchi").fetchone()
+        total_in_db = int(total_row["total"])
 
     return LoadSummary(
         rows_read=rows_read,
@@ -304,14 +335,17 @@ def load_csv_to_db(
         updated=updated,
         discarded=discarded,
         total_in_db=total_in_db,
+        skipped=skipped,
     )
 
 
-def _print_summary(summary: LoadSummary, csv_path: Path, db_path: Path) -> None:
-    print(f"Importazione CSV -> SQLite completata ({csv_path} -> {db_path})")
+def _print_summary(summary: LoadSummary, csv_path: Path, target_label: str) -> None:
+    print(f"Importazione CSV -> DB completata ({csv_path} -> {target_label})")
     print(f"- Righe lette   : {summary.rows_read}")
     print(f"- Nuovi inseriti: {summary.inserted}")
     print(f"- Aggiornati    : {summary.updated}")
+    if summary.skipped:
+        print(f"- Saltati       : {summary.skipped}")
     print(f"- Scartate      : {len(summary.discarded)}")
     print(f"- Totale nel DB : {summary.total_in_db}")
     if summary.discarded:
@@ -323,7 +357,7 @@ def _print_summary(summary: LoadSummary, csv_path: Path, db_path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Carica i bivacchi da data/raw/bivacchi_manuali.csv in bivacchi.db tramite upsert."
+        description="Carica i bivacchi da data/raw/bivacchi_manuali.csv in SQLite o PostgreSQL."
     )
     parser.add_argument(
         "--csv-path",
@@ -334,13 +368,34 @@ def main() -> None:
     parser.add_argument(
         "--db-path",
         type=Path,
-        default=DB_PATH,
-        help="Percorso al database SQLite di destinazione.",
+        default=None,
+        help="Percorso al database SQLite di destinazione (forza SQLite ignorando DATABASE_URL).",
+    )
+    parser.add_argument(
+        "--database-url",
+        type=str,
+        default=None,
+        help="URL PostgreSQL di destinazione (alternativa alla variabile DATABASE_URL).",
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Non sovrascrive i record già presenti nel DB (ON CONFLICT (id) DO NOTHING).",
     )
     args = parser.parse_args()
 
-    summary = load_csv_to_db(csv_path=args.csv_path, db_path=args.db_path)
-    _print_summary(summary, csv_path=args.csv_path, db_path=args.db_path)
+    summary = load_csv_to_db(
+        csv_path=args.csv_path,
+        db_path=args.db_path,
+        database_url=args.database_url,
+        skip_existing=args.skip_existing,
+    )
+    target_db_path, target_database_url = _resolve_target_database(
+        db_path=args.db_path,
+        database_url=args.database_url,
+    )
+    target_label = "PostgreSQL (DATABASE_URL)" if target_database_url else str(target_db_path)
+    _print_summary(summary, csv_path=args.csv_path, target_label=target_label)
 
 
 if __name__ == "__main__":

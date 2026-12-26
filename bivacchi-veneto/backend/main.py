@@ -1,11 +1,9 @@
-"""Applicazione FastAPI per le API dei bivacchi del Veneto."""
+"""Applicazione FastAPI per le API dei bivacchi (SQLite / PostgreSQL)."""
 
 from __future__ import annotations
 
 import csv
-import json
 import os
-import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -19,80 +17,41 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend.db import (
+    BIVACCHI_COLUMNS,
+    DEFAULT_DB_PATH,
+    SELECT_BIVACCHI_COLUMNS,
+    DatabaseConnection,
+    build_insert_sql,
+    build_update_sql,
+    get_database_url,
+    get_db_error_types,
+    get_db_path,
+    open_db_connection,
+    parse_bool_env,
+    row_to_bivacco,
+    serialize_bivacco_row,
+)
 from backend.models import Bivacco
 
-DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "processed" / "bivacchi.db"
 DEFAULT_CSV_PATH = PROJECT_ROOT / "data" / "raw" / "bivacchi_manuali.csv"
-
-CSV_COLUMNS = (
-    "id",
-    "nome",
-    "gruppo_montuoso",
-    "comune",
-    "provincia",
-    "quota_m",
-    "posti_letto",
-    "lat",
-    "lon",
-    "acqua_vicina",
-    "stato",
-    "note_accesso",
-    "fonti_url",
-)
-
-SELECT_BIVACCHI_COLUMNS = (
-    "id, nome, gruppo_montuoso, comune, provincia, quota_m, "
-    "posti_letto, lat, lon, acqua_vicina, stato, note_accesso, fonti_url"
-)
-
-INSERT_BIVACCO_SQL = """
-INSERT INTO bivacchi (
-    id, nome, gruppo_montuoso, comune, provincia, quota_m,
-    posti_letto, lat, lon, acqua_vicina, stato, note_accesso, fonti_url
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
-
-UPDATE_BIVACCO_SQL = """
-UPDATE bivacchi SET
-    nome = ?,
-    gruppo_montuoso = ?,
-    comune = ?,
-    provincia = ?,
-    quota_m = ?,
-    posti_letto = ?,
-    lat = ?,
-    lon = ?,
-    acqua_vicina = ?,
-    stato = ?,
-    note_accesso = ?,
-    fonti_url = ?
-WHERE id = ?
-"""
+CSV_COLUMNS = BIVACCHI_COLUMNS
 
 _CSV_LOCK = threading.Lock()
 
-app = FastAPI(
-    title="Bivacchi Veneto API",
-    description=(
-        "API REST per la consultazione dei bivacchi alpini del Triveneto "
-        "(Veneto, Trentino-Alto Adige e Friuli-Venezia Giulia)."
-    ),
-    version="0.1.0",
-)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-    allow_headers=["*"],
-)
+def parse_cors_origins(raw: Optional[str] = None) -> list[str]:
+    """Analizza CORS_ORIGINS separato da virgole; fallback a ['*'] se assente."""
+    value = os.getenv("CORS_ORIGINS") if raw is None else raw
+    if value is None or not value.strip():
+        return ["*"]
+    origins = [origin.strip() for origin in value.split(",") if origin.strip()]
+    return origins or ["*"]
 
 
-def get_db_path() -> Path:
-    """Restituisce il percorso del database SQLite configurato."""
-    env_path = os.getenv("BIVACCHI_DB_PATH")
-    return Path(env_path) if env_path else DEFAULT_DB_PATH
+def get_cors_origins() -> list[str]:
+    """Restituisce le origini CORS configurate tramite variabile d'ambiente."""
+    return parse_cors_origins()
 
 
 def get_csv_path() -> Path:
@@ -101,68 +60,46 @@ def get_csv_path() -> Path:
     return Path(env_path) if env_path else DEFAULT_CSV_PATH
 
 
+def is_read_only_mode() -> bool:
+    """Indica se le operazioni di scrittura (POST/PUT) sono disabilitate."""
+    return parse_bool_env("READ_ONLY_MODE", default=False)
+
+
+def get_sync_csv_on_write(
+    database_url: Optional[str] = Depends(get_database_url),
+) -> bool:
+    """Determina se sincronizzare il CSV dopo POST/PUT (sempre False su Postgres)."""
+    if database_url is not None:
+        return False
+    return parse_bool_env("SYNC_CSV_ON_WRITE", default=True)
+
+
 def get_db_connection(
     db_path: Path = Depends(get_db_path),
-) -> Iterator[sqlite3.Connection]:
-    """Apre una connessione SQLite per richiesta e la chiude al termine."""
-    if not db_path.is_file():
+    database_url: Optional[str] = Depends(get_database_url),
+) -> Iterator[DatabaseConnection]:
+    """Apre una connessione SQLite o PostgreSQL per richiesta e la chiude al termine."""
+    try:
+        db = open_db_connection(
+            db_path=db_path,
+            database_url=database_url,
+            require_existing_sqlite=True,
+        )
+    except FileNotFoundError as exc:
         raise HTTPException(
             status_code=503,
-            detail=f"Database non disponibile: {db_path}",
-        )
+            detail=str(exc),
+        ) from exc
+    except (ValueError, RuntimeError, *get_db_error_types()) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Database non disponibile: {exc}",
+        ) from exc
 
-    conn = sqlite3.connect(db_path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
     try:
-        yield conn
+        yield db
     finally:
-        conn.close()
-
-
-def _row_to_bivacco(row: sqlite3.Row) -> Bivacco:
-    """Converte una riga SQLite in un'istanza validata di Bivacco."""
-    fonti_raw = row["fonti_url"]
-    fonti_url = json.loads(fonti_raw) if fonti_raw else []
-    acqua_raw = row["acqua_vicina"]
-    acqua_vicina = None if acqua_raw is None else bool(acqua_raw)
-
-    return Bivacco(
-        id=row["id"],
-        nome=row["nome"],
-        gruppo_montuoso=row["gruppo_montuoso"],
-        comune=row["comune"],
-        provincia=row["provincia"],
-        quota_m=row["quota_m"],
-        posti_letto=row["posti_letto"],
-        lat=row["lat"],
-        lon=row["lon"],
-        acqua_vicina=acqua_vicina,
-        stato=row["stato"],
-        note_accesso=row["note_accesso"],
-        fonti_url=fonti_url,
-    )
-
-
-def _serialize_bivacco_db_row(bivacco: Bivacco) -> tuple[Any, ...]:
-    """Serializza un Bivacco nei tipi colonna previsti dalla tabella SQLite."""
-    acqua_val = None if bivacco.acqua_vicina is None else int(bivacco.acqua_vicina)
-    stato_val = bivacco.stato.value if hasattr(bivacco.stato, "value") else str(bivacco.stato)
-    fonti_json = json.dumps([str(url) for url in bivacco.fonti_url], ensure_ascii=False)
-    return (
-        bivacco.id,
-        bivacco.nome,
-        bivacco.gruppo_montuoso,
-        bivacco.comune,
-        bivacco.provincia,
-        bivacco.quota_m,
-        bivacco.posti_letto,
-        bivacco.lat,
-        bivacco.lon,
-        acqua_val,
-        stato_val,
-        bivacco.note_accesso,
-        fonti_json,
-    )
+        db.close()
 
 
 def _serialize_bivacco_csv_row(bivacco: Bivacco) -> list[str]:
@@ -172,7 +109,11 @@ def _serialize_bivacco_csv_row(bivacco: Bivacco) -> list[str]:
         if bivacco.acqua_vicina is None
         else ("true" if bivacco.acqua_vicina else "false")
     )
-    stato_str = bivacco.stato.value if hasattr(bivacco.stato, "value") else str(bivacco.stato)
+    stato_str = (
+        bivacco.stato.value
+        if hasattr(bivacco.stato, "value")
+        else str(bivacco.stato)
+    )
     return [
         bivacco.id,
         bivacco.nome,
@@ -234,7 +175,11 @@ def _upsert_bivacco_in_csv(bivacco: Bivacco, csv_path: Path) -> None:
         else:
             header = [col.strip() for col in rows[0]]
             id_idx = header.index("id") if "id" in header else 0
-            formatted_row = [row_by_col.get(col, "") for col in header] if set(CSV_COLUMNS).issubset(header) else new_row
+            formatted_row = (
+                [row_by_col.get(col, "") for col in header]
+                if set(CSV_COLUMNS).issubset(header)
+                else new_row
+            )
 
             updated = False
             for idx in range(1, len(rows)):
@@ -326,193 +271,247 @@ def _resolve_bbox_bounds(
     return min_lat, max_lat, min_lon, max_lon
 
 
-@app.get("/health", tags=["sistema"])
-def health_check() -> dict[str, str]:
-    """Verifica lo stato dell'applicazione."""
-    return {"status": "ok"}
-
-
-@app.get("/bivacchi", response_model=list[Bivacco], tags=["bivacchi"])
-def list_bivacchi(
-    provincia: Optional[str] = Query(
-        default=None,
-        min_length=2,
-        max_length=2,
-        pattern=r"^[A-Za-z]{2}$",
-        description="Sigla della provincia a 2 lettere (es. BL, VI, TV, VR, TN, BZ, PN, UD).",
-    ),
-    quota_min: Optional[int] = Query(
-        default=None,
-        ge=0,
-        le=4000,
-        description="Altitudine minima in metri sul livello del mare.",
-    ),
-    quota_max: Optional[int] = Query(
-        default=None,
-        ge=0,
-        le=4000,
-        description="Altitudine massima in metri sul livello del mare.",
-    ),
-    posti_letto_min: Optional[int] = Query(
-        default=None,
-        ge=0,
-        le=100,
-        description="Numero minimo di posti letto disponibili.",
-    ),
-    min_lat: Optional[float] = Query(
-        default=None,
-        ge=-90.0,
-        le=90.0,
-        description="Latitudine minima del bounding box (Sud).",
-    ),
-    max_lat: Optional[float] = Query(
-        default=None,
-        ge=-90.0,
-        le=90.0,
-        description="Latitudine massima del bounding box (Nord).",
-    ),
-    min_lon: Optional[float] = Query(
-        default=None,
-        ge=-180.0,
-        le=180.0,
-        description="Longitudine minima del bounding box (Ovest).",
-    ),
-    max_lon: Optional[float] = Query(
-        default=None,
-        ge=-180.0,
-        le=180.0,
-        description="Longitudine massima del bounding box (Est).",
-    ),
-    bbox: Optional[str] = Query(
-        default=None,
-        description="Bounding box geografico nel formato 'min_lon,min_lat,max_lon,max_lat'.",
-    ),
-    conn: sqlite3.Connection = Depends(get_db_connection),
-) -> list[Bivacco]:
-    """Restituisce la lista dei bivacchi filtrata per i parametri specificati."""
-    if quota_min is not None and quota_max is not None and quota_min > quota_max:
-        raise HTTPException(
-            status_code=422,
-            detail="quota_min non può essere maggiore di quota_max.",
-        )
-
-    eff_min_lat, eff_max_lat, eff_min_lon, eff_max_lon = _resolve_bbox_bounds(
-        bbox=bbox,
-        min_lat=min_lat,
-        max_lat=max_lat,
-        min_lon=min_lon,
-        max_lon=max_lon,
+def create_app() -> FastAPI:
+    """Costruisce e configura l'istanza FastAPI leggendo le variabili d'ambiente."""
+    application = FastAPI(
+        title="Bivacchi Veneto API",
+        description=(
+            "API REST per la consultazione dei bivacchi alpini del Triveneto "
+            "(Veneto, Trentino-Alto Adige e Friuli-Venezia Giulia)."
+        ),
+        version="0.1.0",
     )
 
-    conditions: list[str] = []
-    params: list[Any] = []
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=get_cors_origins(),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+        allow_headers=["*"],
+    )
 
-    if provincia is not None:
-        conditions.append("UPPER(provincia) = ?")
-        params.append(provincia.strip().upper())
-    if quota_min is not None:
-        conditions.append("quota_m >= ?")
-        params.append(quota_min)
-    if quota_max is not None:
-        conditions.append("quota_m <= ?")
-        params.append(quota_max)
-    if posti_letto_min is not None:
-        conditions.append("posti_letto >= ?")
-        params.append(posti_letto_min)
-    if eff_min_lat is not None:
-        conditions.append("lat >= ?")
-        params.append(eff_min_lat)
-    if eff_max_lat is not None:
-        conditions.append("lat <= ?")
-        params.append(eff_max_lat)
-    if eff_min_lon is not None:
-        conditions.append("lon >= ?")
-        params.append(eff_min_lon)
-    if eff_max_lon is not None:
-        conditions.append("lon <= ?")
-        params.append(eff_max_lon)
+    @application.get("/health", tags=["sistema"])
+    def health_check() -> dict[str, str]:
+        """Verifica lo stato dell'applicazione."""
+        return {"status": "ok"}
 
-    query = f"SELECT {SELECT_BIVACCHI_COLUMNS} FROM bivacchi"
-    if conditions:
-        query += " WHERE " + " AND ".join(conditions)
-    query += " ORDER BY nome ASC"
+    @application.get("/bivacchi", response_model=list[Bivacco], tags=["bivacchi"])
+    def list_bivacchi(
+        provincia: Optional[str] = Query(
+            default=None,
+            min_length=2,
+            max_length=2,
+            pattern=r"^[A-Za-z]{2}$",
+            description="Sigla della provincia a 2 lettere (es. BL, VI, TV, VR, TN, BZ, PN, UD).",
+        ),
+        quota_min: Optional[int] = Query(
+            default=None,
+            ge=0,
+            le=4000,
+            description="Altitudine minima in metri sul livello del mare.",
+        ),
+        quota_max: Optional[int] = Query(
+            default=None,
+            ge=0,
+            le=4000,
+            description="Altitudine massima in metri sul livello del mare.",
+        ),
+        posti_letto_min: Optional[int] = Query(
+            default=None,
+            ge=0,
+            le=100,
+            description="Numero minimo di posti letto disponibili.",
+        ),
+        min_lat: Optional[float] = Query(
+            default=None,
+            ge=-90.0,
+            le=90.0,
+            description="Latitudine minima del bounding box (Sud).",
+        ),
+        max_lat: Optional[float] = Query(
+            default=None,
+            ge=-90.0,
+            le=90.0,
+            description="Latitudine massima del bounding box (Nord).",
+        ),
+        min_lon: Optional[float] = Query(
+            default=None,
+            ge=-180.0,
+            le=180.0,
+            description="Longitudine minima del bounding box (Ovest).",
+        ),
+        max_lon: Optional[float] = Query(
+            default=None,
+            ge=-180.0,
+            le=180.0,
+            description="Longitudine massima del bounding box (Est).",
+        ),
+        bbox: Optional[str] = Query(
+            default=None,
+            description="Bounding box geografico nel formato 'min_lon,min_lat,max_lon,max_lat'.",
+        ),
+        db: DatabaseConnection = Depends(get_db_connection),
+    ) -> list[Bivacco]:
+        """Restituisce la lista dei bivacchi filtrata per i parametri specificati."""
+        if quota_min is not None and quota_max is not None and quota_min > quota_max:
+            raise HTTPException(
+                status_code=422,
+                detail="quota_min non può essere maggiore di quota_max.",
+            )
 
-    rows = conn.execute(query, params).fetchall()
-    return [_row_to_bivacco(row) for row in rows]
-
-
-@app.post("/bivacchi", response_model=Bivacco, status_code=201, tags=["bivacchi"])
-def create_bivacco(
-    bivacco: Bivacco,
-    conn: sqlite3.Connection = Depends(get_db_connection),
-    csv_path: Path = Depends(get_csv_path),
-) -> Bivacco:
-    """Crea un nuovo bivacco nel database SQLite e lo appende al CSV manuale."""
-    try:
-        conn.execute(INSERT_BIVACCO_SQL, _serialize_bivacco_db_row(bivacco))
-        conn.commit()
-    except sqlite3.IntegrityError as exc:
-        conn.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail=f"Bivacco '{bivacco.id}' già esistente.",
-        ) from exc
-
-    _append_bivacco_to_csv(bivacco, csv_path)
-
-    row = conn.execute(
-        f"SELECT {SELECT_BIVACCHI_COLUMNS} FROM bivacchi WHERE id = ?",
-        (bivacco.id,),
-    ).fetchone()
-    return _row_to_bivacco(row) if row is not None else bivacco
-
-
-@app.put("/bivacchi/{bivacco_id}", response_model=Bivacco, status_code=200, tags=["bivacchi"])
-def update_bivacco(
-    bivacco_id: str,
-    bivacco: Bivacco,
-    conn: sqlite3.Connection = Depends(get_db_connection),
-    csv_path: Path = Depends(get_csv_path),
-) -> Bivacco:
-    """Aggiorna un bivacco esistente nel database SQLite e nel CSV manuale."""
-    if bivacco.id != bivacco_id:
-        raise HTTPException(
-            status_code=400,
-            detail="L'id nel body deve corrispondere a quello nell'URL.",
+        eff_min_lat, eff_max_lat, eff_min_lon, eff_max_lon = _resolve_bbox_bounds(
+            bbox=bbox,
+            min_lat=min_lat,
+            max_lat=max_lat,
+            min_lon=min_lon,
+            max_lon=max_lon,
         )
 
-    serialized = _serialize_bivacco_db_row(bivacco)
-    cursor = conn.execute(UPDATE_BIVACCO_SQL, (*serialized[1:], bivacco_id))
-    if cursor.rowcount == 0:
-        conn.rollback()
-        raise HTTPException(
-            status_code=404,
-            detail=f"Bivacco '{bivacco_id}' non trovato.",
+        conditions: list[str] = []
+        params: list[Any] = []
+
+        if provincia is not None:
+            conditions.append("UPPER(provincia) = ?")
+            params.append(provincia.strip().upper())
+        if quota_min is not None:
+            conditions.append("quota_m >= ?")
+            params.append(quota_min)
+        if quota_max is not None:
+            conditions.append("quota_m <= ?")
+            params.append(quota_max)
+        if posti_letto_min is not None:
+            conditions.append("posti_letto >= ?")
+            params.append(posti_letto_min)
+        if eff_min_lat is not None:
+            conditions.append("lat >= ?")
+            params.append(eff_min_lat)
+        if eff_max_lat is not None:
+            conditions.append("lat <= ?")
+            params.append(eff_max_lat)
+        if eff_min_lon is not None:
+            conditions.append("lon >= ?")
+            params.append(eff_min_lon)
+        if eff_max_lon is not None:
+            conditions.append("lon <= ?")
+            params.append(eff_max_lon)
+
+        query = f"SELECT {SELECT_BIVACCHI_COLUMNS} FROM bivacchi"
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += " ORDER BY nome ASC"
+
+        rows = db.execute(query, params).fetchall()
+        return [row_to_bivacco(row) for row in rows]
+
+    @application.post(
+        "/bivacchi",
+        response_model=Bivacco,
+        status_code=201,
+        tags=["bivacchi"],
+    )
+    def create_bivacco(
+        bivacco: Bivacco,
+        db: DatabaseConnection = Depends(get_db_connection),
+        csv_path: Path = Depends(get_csv_path),
+        sync_csv: bool = Depends(get_sync_csv_on_write),
+        read_only: bool = Depends(is_read_only_mode),
+    ) -> Bivacco:
+        """Crea un nuovo bivacco nel database e, se abilitato, lo appende al CSV."""
+        if read_only:
+            raise HTTPException(
+                status_code=403,
+                detail="API in modalità sola lettura.",
+            )
+
+        try:
+            db.execute(
+                build_insert_sql(is_postgres=db.is_postgres),
+                serialize_bivacco_row(bivacco, is_postgres=db.is_postgres),
+            )
+            db.commit()
+        except db.integrity_error_types as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Bivacco '{bivacco.id}' già esistente.",
+            ) from exc
+
+        if sync_csv:
+            _append_bivacco_to_csv(bivacco, csv_path)
+
+        row = db.execute(
+            f"SELECT {SELECT_BIVACCHI_COLUMNS} FROM bivacchi WHERE id = ?",
+            (bivacco.id,),
+        ).fetchone()
+        return row_to_bivacco(row) if row is not None else bivacco
+
+    @application.put(
+        "/bivacchi/{bivacco_id}",
+        response_model=Bivacco,
+        status_code=200,
+        tags=["bivacchi"],
+    )
+    def update_bivacco(
+        bivacco_id: str,
+        bivacco: Bivacco,
+        db: DatabaseConnection = Depends(get_db_connection),
+        csv_path: Path = Depends(get_csv_path),
+        sync_csv: bool = Depends(get_sync_csv_on_write),
+        read_only: bool = Depends(is_read_only_mode),
+    ) -> Bivacco:
+        """Aggiorna un bivacco esistente nel database e, se abilitato, nel CSV."""
+        if read_only:
+            raise HTTPException(
+                status_code=403,
+                detail="API in modalità sola lettura.",
+            )
+
+        if bivacco.id != bivacco_id:
+            raise HTTPException(
+                status_code=400,
+                detail="L'id nel body deve corrispondere a quello nell'URL.",
+            )
+
+        serialized = serialize_bivacco_row(bivacco, is_postgres=db.is_postgres)
+        cursor = db.execute(
+            build_update_sql(is_postgres=db.is_postgres),
+            (*serialized[1:], bivacco_id),
         )
+        if cursor.rowcount == 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=404,
+                detail=f"Bivacco '{bivacco_id}' non trovato.",
+            )
 
-    conn.commit()
-    _upsert_bivacco_in_csv(bivacco, csv_path)
+        db.commit()
+        if sync_csv:
+            _upsert_bivacco_in_csv(bivacco, csv_path)
 
-    row = conn.execute(
-        f"SELECT {SELECT_BIVACCHI_COLUMNS} FROM bivacchi WHERE id = ?",
-        (bivacco_id,),
-    ).fetchone()
-    return _row_to_bivacco(row) if row is not None else bivacco
+        row = db.execute(
+            f"SELECT {SELECT_BIVACCHI_COLUMNS} FROM bivacchi WHERE id = ?",
+            (bivacco_id,),
+        ).fetchone()
+        return row_to_bivacco(row) if row is not None else bivacco
+
+    @application.get("/bivacchi/{bivacco_id}", response_model=Bivacco, tags=["bivacchi"])
+    def get_bivacco(
+        bivacco_id: str,
+        db: DatabaseConnection = Depends(get_db_connection),
+    ) -> Bivacco:
+        """Restituisce il dettaglio di un singolo bivacco per ID."""
+        row = db.execute(
+            f"SELECT {SELECT_BIVACCHI_COLUMNS} FROM bivacchi WHERE id = ?",
+            (bivacco_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Bivacco '{bivacco_id}' non trovato.",
+            )
+        return row_to_bivacco(row)
+
+    return application
 
 
-@app.get("/bivacchi/{bivacco_id}", response_model=Bivacco, tags=["bivacchi"])
-def get_bivacco(
-    bivacco_id: str,
-    conn: sqlite3.Connection = Depends(get_db_connection),
-) -> Bivacco:
-    """Restituisce il dettaglio di un singolo bivacco per ID."""
-    row = conn.execute(
-        f"SELECT {SELECT_BIVACCHI_COLUMNS} FROM bivacchi WHERE id = ?",
-        (bivacco_id,),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Bivacco '{bivacco_id}' non trovato.",
-        )
-    return _row_to_bivacco(row)
+app = create_app()

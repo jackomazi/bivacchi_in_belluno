@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Plus } from "lucide-react";
+import { Plus, RefreshCw } from "lucide-react";
 import BivacchiMap from "@/components/BivacchiMap";
 import BivaccoDetailCard from "@/components/BivaccoDetailCard";
 import BivaccoFormDrawer, {
@@ -31,6 +31,7 @@ export default function BivacchiExplorer() {
 
   const [bivacchi, setBivacchi] = useState<Bivacco[]>([]);
   const [loading, setLoading] = useState(true);
+  const [slowLoading, setSlowLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -70,6 +71,22 @@ export default function BivacchiExplorer() {
 
   const hasActiveFilters =
     provincia !== "" || quotaMinInput.trim() !== "" || quotaMaxInput.trim() !== "";
+
+  // Avviso discreto se il backend impiega >5s (es. cold start Render Free)
+  useEffect(() => {
+    if (!loading) {
+      setSlowLoading(false);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      setSlowLoading(true);
+    }, 5000);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [loading]);
 
   // Healthcheck iniziale del backend FastAPI
   useEffect(() => {
@@ -280,10 +297,20 @@ export default function BivacchiExplorer() {
         selectedId={selectedBivacco?.id ?? null}
         onSelectBivacco={handleSelectBivacco}
         loading={loading}
+        slowLoading={slowLoading}
         error={error}
         apiOnline={apiOnline}
         onRetry={() => setReloadNonce((n) => n + 1)}
       />
+
+      {!sidebarOpen && loading && slowLoading && !error && (
+        <div className="pointer-events-none absolute top-4 left-1/2 z-[610] -translate-x-1/2">
+          <div className="flex items-center gap-2 rounded-full border border-amber-200/90 bg-amber-50/95 px-4 py-2 text-xs font-medium text-amber-900 shadow-lg backdrop-blur-md">
+            <RefreshCw className="h-3.5 w-3.5 animate-spin text-amber-700" />
+            <span>Avvio del server in corso, potrebbe volerci fino a 1 minuto...</span>
+          </div>
+        </div>
+      )}
 
       {/* Icona '+' cliccabile in alto a destra per inserire un nuovo bivacco */}
       <div className="pointer-events-none absolute top-4 right-4 z-[640]">

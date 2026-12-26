@@ -2,25 +2,50 @@
 
 from __future__ import annotations
 
+import sqlite3
+import sys
+import types
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.main import app, get_csv_path, get_db_path
+from backend.db import (
+    DatabaseConnection,
+    get_database_url,
+    normalize_database_url,
+    open_db_connection,
+    row_to_bivacco,
+    serialize_bivacco_row,
+)
+from backend.main import (
+    app,
+    create_app,
+    get_csv_path,
+    get_db_connection,
+    get_db_path,
+    get_sync_csv_on_write,
+    parse_cors_origins,
+)
+from backend.models import Bivacco
 from etl.load_csv_to_db import load_csv_to_db
 from etl.seed_mock_db import seed_database
 
 
 @pytest.fixture()
-def client(tmp_path: Path):
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Client FastAPI configurato su database SQLite e CSV temporanei."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("SYNC_CSV_ON_WRITE", raising=False)
+    monkeypatch.delenv("READ_ONLY_MODE", raising=False)
+
     db_path = tmp_path / "bivacchi.db"
     csv_path = tmp_path / "bivacchi_manuali.csv"
     seed_database(db_path)
 
     app.dependency_overrides[get_db_path] = lambda: db_path
     app.dependency_overrides[get_csv_path] = lambda: csv_path
+    app.dependency_overrides[get_database_url] = lambda: None
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
@@ -386,3 +411,327 @@ def test_trentino_and_fvg_provinces_supported_in_crud_and_filter(
     assert update_resp.status_code == 200
     assert update_resp.json()["provincia"] == expected_provincia
     assert update_resp.json()["nome"] == f"Bivacco {expected_provincia} Aggiornato"
+
+
+def test_health_endpoint(client: TestClient) -> None:
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_database_url_normalization_and_psycopg_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert normalize_database_url(None) is None
+    assert normalize_database_url("   ") is None
+    assert (
+        normalize_database_url("postgres://user:pass@db.supabase.co:5432/postgres")
+        == "postgresql://user:pass@db.supabase.co:5432/postgres"
+    )
+    assert (
+        normalize_database_url("postgresql://user:pass@db.supabase.co:5432/postgres")
+        == "postgresql://user:pass@db.supabase.co:5432/postgres"
+    )
+    with pytest.raises(ValueError):
+        normalize_database_url("mysql://user:pass@localhost/db")
+
+    captured: dict = {}
+
+    class FakePgError(Exception):
+        pass
+
+    class FakePgIntegrityError(FakePgError):
+        pass
+
+    class FakePgConn:
+        def execute(self, sql, params=()):
+            return None
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            captured["closed"] = True
+
+    def fake_connect(dsn, **kwargs):
+        captured["dsn"] = dsn
+        captured["kwargs"] = kwargs
+        return FakePgConn()
+
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = fake_connect
+    fake_psycopg.Error = FakePgError
+    fake_psycopg.IntegrityError = FakePgIntegrityError
+
+    fake_rows = types.ModuleType("psycopg.rows")
+    fake_rows.dict_row = object()
+    fake_psycopg.rows = fake_rows
+
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+    monkeypatch.setitem(sys.modules, "psycopg.rows", fake_rows)
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgres://postgres:secret@aws-0-eu-central-1.pooler.supabase.com:5432/postgres",
+    )
+
+    with open_db_connection(database_url=get_database_url()) as db:
+        assert db.is_postgres is True
+        assert captured["dsn"].startswith("postgresql://")
+        assert captured["kwargs"]["connect_timeout"] == 10
+        assert captured["kwargs"]["row_factory"] is fake_rows.dict_row
+
+    assert captured["closed"] is True
+
+
+def test_postgres_mode_crud_and_never_writes_csv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifica CRUD su backend PostgreSQL simulato e divieto assoluto di scrittura CSV."""
+    seed_db = tmp_path / "seed.db"
+    seed_database(seed_db)
+    csv_path = tmp_path / "bivacchi_manuali.csv"
+
+    class FakePostgresIntegrityError(Exception):
+        pass
+
+    class FakePostgresCursor:
+        def __init__(self, rows=None, rowcount: int = 0) -> None:
+            self._rows = rows or []
+            self.rowcount = rowcount
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+    class FakePostgresConn:
+        def __init__(self, sqlite_conn: sqlite3.Connection) -> None:
+            self._sqlite = sqlite_conn
+
+        def execute(self, sql: str, params=()):
+            sql_sqlite = sql.replace("%s::jsonb", "?").replace("%s", "?")
+            try:
+                cur = self._sqlite.execute(sql_sqlite, params)
+            except sqlite3.IntegrityError as exc:
+                raise FakePostgresIntegrityError(str(exc)) from exc
+            rows = [dict(r) for r in cur.fetchall()]
+            for row in rows:
+                if "acqua_vicina" in row and row["acqua_vicina"] is not None:
+                    row["acqua_vicina"] = bool(row["acqua_vicina"])
+            return FakePostgresCursor(rows=rows, rowcount=cur.rowcount)
+
+        def commit(self) -> None:
+            self._sqlite.commit()
+
+        def rollback(self) -> None:
+            self._sqlite.rollback()
+
+        def close(self) -> None:
+            self._sqlite.close()
+
+    class FakePgDb(DatabaseConnection):
+        @property
+        def integrity_error_types(self):
+            return (FakePostgresIntegrityError,)
+
+    def override_get_db():
+        raw = sqlite3.connect(seed_db, check_same_thread=False)
+        raw.row_factory = sqlite3.Row
+        db = FakePgDb(FakePostgresConn(raw), is_postgres=True)
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/postgres")
+    monkeypatch.setenv("SYNC_CSV_ON_WRITE", "true")
+    monkeypatch.delenv("READ_ONLY_MODE", raising=False)
+
+    assert get_sync_csv_on_write("postgresql://user:pass@localhost:5432/postgres") is False
+
+    app.dependency_overrides[get_db_connection] = override_get_db
+    app.dependency_overrides[get_csv_path] = lambda: csv_path
+    app.dependency_overrides[get_database_url] = (
+        lambda: "postgresql://user:pass@localhost:5432/postgres"
+    )
+    try:
+        with TestClient(app) as pg_client:
+            list_resp = pg_client.get("/bivacchi")
+            assert list_resp.status_code == 200
+            assert len(list_resp.json()) == 5
+
+            payload = {
+                "id": "bivacco-pg-test",
+                "nome": "Bivacco Postgres",
+                "gruppo_montuoso": "Lagorai",
+                "comune": "Castello Tesino",
+                "provincia": "TN",
+                "quota_m": 2120,
+                "posti_letto": 6,
+                "lat": 46.15,
+                "lon": 11.62,
+                "acqua_vicina": True,
+                "stato": "aperto",
+                "note_accesso": "Sentiero 380",
+                "fonti_url": ["https://www.cai.it/"],
+            }
+            post_resp = pg_client.post("/bivacchi", json=payload)
+            assert post_resp.status_code == 201
+            assert post_resp.json()["id"] == "bivacco-pg-test"
+            assert post_resp.json()["acqua_vicina"] is True
+
+            dup_resp = pg_client.post("/bivacchi", json=payload)
+            assert dup_resp.status_code == 409
+
+            updated = {**payload, "quota_m": 2135}
+            put_resp = pg_client.put("/bivacchi/bivacco-pg-test", json=updated)
+            assert put_resp.status_code == 200
+            assert put_resp.json()["quota_m"] == 2135
+
+            get_resp = pg_client.get("/bivacchi/bivacco-pg-test")
+            assert get_resp.status_code == 200
+            assert get_resp.json()["quota_m"] == 2135
+
+            missing_resp = pg_client.get("/bivacchi/non-esiste")
+            assert missing_resp.status_code == 404
+
+            assert not csv_path.exists()
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_sync_csv_on_write_disabled_on_sqlite(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SYNC_CSV_ON_WRITE", "false")
+    csv_path = tmp_path / "bivacchi_manuali.csv"
+
+    payload = {
+        "id": "bivacco-no-csv-sync",
+        "nome": "Bivacco No CSV",
+        "gruppo_montuoso": "Marmarole",
+        "comune": "Auronzo di Cadore",
+        "provincia": "BL",
+        "quota_m": 2300,
+        "posti_letto": 4,
+        "lat": 46.50,
+        "lon": 12.30,
+    }
+    post_resp = client.post("/bivacchi", json=payload)
+    assert post_resp.status_code == 201
+    assert not csv_path.exists()
+
+    put_resp = client.put(
+        "/bivacchi/bivacco-no-csv-sync",
+        json={**payload, "quota_m": 2310},
+    )
+    assert put_resp.status_code == 200
+    assert not csv_path.exists()
+
+
+def test_read_only_mode_blocks_post_and_put(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("READ_ONLY_MODE", "true")
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/bivacchi").status_code == 200
+    assert client.get("/bivacchi/bivacco-fanton").status_code == 200
+
+    payload = {
+        "id": "bivacco-ro-test",
+        "nome": "Bivacco Read Only",
+        "gruppo_montuoso": "Marmarole",
+        "comune": "Auronzo di Cadore",
+        "provincia": "BL",
+        "quota_m": 2100,
+        "lat": 46.5,
+        "lon": 12.3,
+    }
+    post_resp = client.post("/bivacchi", json=payload)
+    assert post_resp.status_code == 403
+
+    put_resp = client.put(
+        "/bivacchi/bivacco-fanton",
+        json={**payload, "id": "bivacco-fanton"},
+    )
+    assert put_resp.status_code == 403
+
+
+def test_cors_origins_env_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert parse_cors_origins(None) == ["*"]
+    assert parse_cors_origins("   ") == ["*"]
+    assert parse_cors_origins("https://app.example.com, http://localhost:3000 ") == [
+        "https://app.example.com",
+        "http://localhost:3000",
+    ]
+
+    monkeypatch.setenv("CORS_ORIGINS", "https://bivacchi.vercel.app,http://localhost:3000")
+    custom_app = create_app()
+    with TestClient(custom_app) as custom_client:
+        allowed = custom_client.options(
+            "/bivacchi",
+            headers={
+                "Origin": "https://bivacchi.vercel.app",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert allowed.status_code == 200
+        assert (
+            allowed.headers.get("access-control-allow-origin")
+            == "https://bivacchi.vercel.app"
+        )
+
+        disallowed = custom_client.options(
+            "/bivacchi",
+            headers={
+                "Origin": "https://evil.example.com",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert disallowed.headers.get("access-control-allow-origin") is None
+
+
+def test_serialize_and_row_to_bivacco_postgres_types() -> None:
+    bivacco = Bivacco(
+        id="bivacco-pg-types",
+        nome="Bivacco Tipi",
+        gruppo_montuoso="Dolomiti",
+        comune="Belluno",
+        provincia="BL",
+        quota_m=2000,
+        posti_letto=6,
+        lat=46.2,
+        lon=12.2,
+        acqua_vicina=True,
+        fonti_url=["https://www.cai.it/"],
+    )
+    pg_tuple = serialize_bivacco_row(bivacco, is_postgres=True)
+    assert pg_tuple[9] is True
+
+    sqlite_tuple = serialize_bivacco_row(bivacco, is_postgres=False)
+    assert sqlite_tuple[9] == 1
+
+    rebuilt = row_to_bivacco(
+        {
+            "id": "bivacco-pg-types",
+            "nome": "Bivacco Tipi",
+            "gruppo_montuoso": "Dolomiti",
+            "comune": "Belluno",
+            "provincia": "BL",
+            "quota_m": 2000,
+            "posti_letto": 6,
+            "lat": 46.2,
+            "lon": 12.2,
+            "acqua_vicina": True,
+            "stato": "aperto",
+            "note_accesso": None,
+            "fonti_url": ["https://www.cai.it/"],
+        }
+    )
+    assert rebuilt == bivacco

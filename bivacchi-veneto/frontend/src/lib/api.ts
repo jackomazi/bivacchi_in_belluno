@@ -1,12 +1,21 @@
 import type { BivacchiFilterParams, Bivacco } from "@/types/bivacco";
 
-const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
-const REQUEST_TIMEOUT_MS = 15000;
+const LOCAL_DEV_API_BASE_URL = "http://127.0.0.1:8000";
+const REQUEST_TIMEOUT_MS = 60000;
+
+function isLocalApiUrl(url: string): boolean {
+  try {
+    const { hostname } = new URL(url);
+    return hostname === "localhost" || hostname === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
 
 export function getApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
   if (!configured) {
-    return DEFAULT_API_BASE_URL;
+    return process.env.NODE_ENV === "production" ? "" : LOCAL_DEV_API_BASE_URL;
   }
   return configured.replace(/\/+$/, "");
 }
@@ -50,11 +59,26 @@ function formatErrorDetail(detail: unknown, fallback: string): string {
   return fallback;
 }
 
+function buildConnectionErrorMessage(apiBaseUrl: string): string {
+  if (!apiBaseUrl) {
+    return "Configurazione API mancante: imposta NEXT_PUBLIC_API_BASE_URL con l'URL del backend.";
+  }
+  if (process.env.NODE_ENV !== "production" && isLocalApiUrl(apiBaseUrl)) {
+    return `Impossibile contattare il backend FastAPI locale su ${apiBaseUrl}. Verifica che sia avviato.`;
+  }
+  return "Impossibile contattare il server delle API. Potrebbe essere in fase di avvio: riprova tra qualche secondo.";
+}
+
 async function fetchJson<T>(
   path: string,
   options: RequestInit = {},
   signal?: AbortSignal,
 ): Promise<T> {
+  const apiBaseUrl = getApiBaseUrl();
+  if (!apiBaseUrl) {
+    throw new ApiError(buildConnectionErrorMessage(""), 0);
+  }
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
@@ -67,7 +91,7 @@ async function fetchJson<T>(
       headers.set("Accept", "application/json");
     }
 
-    const response = await fetch(`${getApiBaseUrl()}${path}`, {
+    const response = await fetch(`${apiBaseUrl}${path}`, {
       ...options,
       headers,
       signal: controller.signal,
@@ -100,15 +124,11 @@ async function fetchJson<T>(
         throw err;
       }
       throw new ApiError(
-        "Timeout nella connessione al backend FastAPI.",
+        "Il server sta impiegando più tempo del previsto a rispondere (possibile avvio a freddo). Riprova tra qualche secondo.",
         408,
       );
     }
-    throw new ApiError(
-      "Impossibile contattare il backend FastAPI. Verifica che sia avviato su " +
-        getApiBaseUrl(),
-      0,
-    );
+    throw new ApiError(buildConnectionErrorMessage(apiBaseUrl), 0);
   } finally {
     clearTimeout(timeoutId);
     signal?.removeEventListener("abort", onExternalAbort);
